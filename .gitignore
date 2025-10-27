@@ -3,3 +3,5 @@
 old_tests/
 *.egg-info/
 build/
+
+.vscode/

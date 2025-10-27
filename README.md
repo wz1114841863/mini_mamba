@@ -2,6 +2,18 @@
 A straightfoward implementation of [Mamba](https://arxiv.org/abs/2312.00752) in PyTorch with a simple parallel scan implementation, offering an major speedup over a sequential implementation, as the parallel scan allows the parallelization over the time dimension.
 It combines the ease of read with good performances when training. Few other functionalities are implemented, like [Jamba](https://www.ai21.com/blog/announcing-jamba), [Vision Mamba](https://arxiv.org/abs/2401.09417) as well as [muP](https://arxiv.org/abs/2203.03466).
 
+
+```
+环境构建
+uv venv --python 3.12  # 这里使用了uv, 可以替换用conda创建
+source ./.venv/bin/activate
+uv pip install -e .  # 可编辑模式本地安装　
+uv pip install -r requirements.txt
+
+运行
+python ./examples/example_llm.py
+```
+
 ## Updates
 - <b>03/08/2024</b> : Added a muP implementation for Mamba and Mamba2. This allows to sweep for optimal hyperparameters on a small model and directly transfer them to a large model. See [this PR](https://github.com/alxndrTL/mamba.py/pull/50)
 - <b>23/07/2024</b> : `mamba.py` is now part of the transformers 🤗 library. See [this PR](https://github.com/huggingface/transformers/pull/30139).
@@ -138,14 +150,14 @@ If you want a full training example (like in llama2.c), you can check the [othel
 muP makes it possible by initializing and scaling the learning rates of the weights the model in a specific way. This is the result of these modifications:
 
 <p align="center">
-    <img src="assets/coord_check_mamba2_mup.png" alt="a python and a mamba" 
+    <img src="assets/coord_check_mamba2_mup.png" alt="a python and a mamba"
     width="1200" height="200" alt="python mamba"/>
 </p>
 
 Without muP, what we get is :
 
 <p align="center">
-    <img src="assets/coord_check_mamba2_no_mup.png" alt="a python and a mamba" 
+    <img src="assets/coord_check_mamba2_no_mup.png" alt="a python and a mamba"
     width="1200" height="200" alt="python mamba"/>
 </p>
 
@@ -155,7 +167,7 @@ And intuitively, if the activations (the "signals") of the network behave the sa
 And this is what we observe in practice when we sweep for the optimal LR :
 
 <p align="center">
-    <img src="assets/sweep_mamba2.png" alt="a python and a mamba" 
+    <img src="assets/sweep_mamba2.png" alt="a python and a mamba"
     width="900" height="340" alt="python mamba"/>
 </p>
 
@@ -172,7 +184,7 @@ That being said, does the two implementations have the same asymptotic performan
 
 ##### `d_model` asymptotic performances
 <p align="center">
-    <img src="assets/training_vs_d_model.png" alt="a python and a mamba" 
+    <img src="assets/training_vs_d_model.png" alt="a python and a mamba"
     width="800" height="413" alt="python mamba"/>
 </p>
 
@@ -180,7 +192,7 @@ We can see that both implementations behave the same as we increase `d_model`. T
 
 ##### `d_state` asymptotic performances
 <p align="center">
-    <img src="assets/training_vs_d_state.png" alt="a python and a mamba" 
+    <img src="assets/training_vs_d_state.png" alt="a python and a mamba"
     width="800" height="413" alt="python mamba"/>
 </p>
 
@@ -196,7 +208,7 @@ They also describe (Annex D) the main data movements of their selective scan : w
 With `d_state=16` (as in `state-spaces/mamba-2.8b-slimpj`), the gap between the two is relatively small, but with `d_state=64` (currently not used in any models), the gap widens. (note the OOM on the second graph)
 
 <p align="center">
-    <img src="assets/training_vs_seqlen_d_state_var.png" alt="a python and a mamba" 
+    <img src="assets/training_vs_seqlen_d_state_var.png" alt="a python and a mamba"
     width="1152" height="240" alt="python mamba"/>
 </p>
 
@@ -213,7 +225,7 @@ We say how kernel fusion impacts the speed while recomputation the memory requie
 ___
 ## Sources and where to learn more
 - the [Mamba paper](https://arxiv.org/abs/2312.00752) : describes the Mamba architecture as implemented in this repo, which allows to model sequences in linear time.
-- the [Mamba implementation](https://github.com/state-spaces/mamba), which is written in PyTorch but uses a parallel scan written in CUDA. This is the version that is the fastest. 
+- the [Mamba implementation](https://github.com/state-spaces/mamba), which is written in PyTorch but uses a parallel scan written in CUDA. This is the version that is the fastest.
 - [a minimal PyTorch implementation of Mamba](https://github.com/johnma2006/mamba-minimal), which implements the scan operation as a sequential loop (its performance are a bit worse than the 'sequential' line in the first graph). This code closely follows [this file](https://github.com/state-spaces/mamba/blob/da2626b5a5f347a8e844ac5e96a2cbcde3c34abb/mamba_ssm/modules/mamba_simple.py) from the officile Mamba implementation, but replaces the CUDA convolution with `torch.nn.Conv1d`, and the selective scan written in CUDA with a sequential loop. The code of this repo follows the structure of these 2 files.
 - [Prefix Sums and Their Applications](https://www.cs.cmu.edu/~guyb/papers/Ble93.pdf), by Guy E. Blelloch (1993).
 - [Parallelizing Linear Recurrent Neural Nets Over Sequence Length](https://arxiv.org/abs/1709.04057) : applies a parallel scan over the sequence in order to get rid of the sequential for-loop.

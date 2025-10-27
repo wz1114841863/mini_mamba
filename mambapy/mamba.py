@@ -1,10 +1,10 @@
 import math
-from dataclasses import dataclass
-from typing import Union
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from dataclasses import dataclass
+from typing import Union
 
 from mambapy.pscan import pscan
 
@@ -28,18 +28,53 @@ See Figure 3 of the paper (page 8) for a visual representation of a MambaBlock.
 
 """
 
+
 @dataclass
 class MambaConfig:
-    d_model: int # D
-    n_layers: int
-    dt_rank: Union[int, str] = 'auto'
-    d_state: int = 16 # N in paper/comments
-    expand_factor: int = 2 # E in paper/comments
-    d_conv: int = 4
+    """配置项说明
+    架构参数:
+        d_model: 模型维度. 模型中传达的向量长度
+        n_layers: Mamba层数
+        expand_factor: 扩展因子
+
+    SSM 参数:
+        d_state: SSM状态维度, 论文中对应N, Mamba隐藏状态的大小, 可以理解为"记忆容量"
+        d_conv: 一维卷积核的大小, 在SSM处理序列之前, 先通过一个短卷积来混合局部信息
+        dt_rank: 时间步参数, 对应于论文中的delta, 模型根据当前输入动态生成delta
+
+    Delta 初始化参数:
+        dt_min: delta的最小值
+        dt_max: delta的最大值
+        dt_init: delta的初始化方法, "random"或"constant"
+        dt_scale: delta初始化的缩放因子
+        dt_init_floor: delta初始化的下限
+
+    其他参数:
+        rms_norm_eps: RMSNorm的epsilon值, 用于数值稳定性
+        base_std: 基础标准差, 用于参数初始化
+
+        bias: 是否在线性层中使用偏置
+        conv_bias: 是否在卷积层中使用偏置
+        inner_layernorms: 是否对内部激活应用LayerNorm
+
+        mup:
+        mup_base_width:
+
+        pscan: 训练时是否使用并行扫描模式
+        use_cuda: 训练时是否使用官方的CUDA实现
+
+    """
+
+    d_model: int  # D, the model dimension
+    n_layers: int  # number of Mamba layers
+    dt_rank: Union[int, str] = "auto"  # delta rank
+    d_state: int = 16  # N in paper/comments, SSM state dimension
+    expand_factor: int = 2  # E in paper/comments, scaling factor
+    d_conv: int = 4  # kernel size of the depthwise conv
 
     dt_min: float = 0.001
     dt_max: float = 0.1
-    dt_init: str = "random" # "random" or "constant"
+    dt_init: str = "random"  # "random" or "constant"
     dt_scale: float = 1.0
     dt_init_floor = 1e-4
 
@@ -48,23 +83,27 @@ class MambaConfig:
 
     bias: bool = False
     conv_bias: bool = True
-    inner_layernorms: bool = False # apply layernorms to internal activations
+    inner_layernorms: bool = False  # apply layernorms to internal activations
 
     mup: bool = False
-    mup_base_width: float = 128 # width=d_model
+    mup_base_width: float = 128  # width=d_model
 
-    pscan: bool = True # use parallel scan mode or sequential mode when training
-    use_cuda: bool = False # use official CUDA implementation when training (not compatible with (b)float16)
+    pscan: bool = True  # use parallel scan mode or sequential mode when training
+    use_cuda: bool = (
+        False  # use official CUDA implementation when training (not compatible with (b)float16)
+    )
 
     def __post_init__(self):
-        self.d_inner = self.expand_factor * self.d_model # E*D = ED in comments
+        """Post-initialization processing"""
+        self.d_inner = self.expand_factor * self.d_model  # E*D = ED in comments
 
-        if self.dt_rank == 'auto':
+        if self.dt_rank == "auto":
             self.dt_rank = math.ceil(self.d_model / 16)
 
         # muP
         if self.mup:
             self.mup_width_mult = self.d_model / self.mup_base_width
+
 
 class Mamba(nn.Module):
     def __init__(self, config: MambaConfig):
@@ -72,31 +111,38 @@ class Mamba(nn.Module):
 
         self.config = config
 
-        self.layers = nn.ModuleList([ResidualBlock(config) for _ in range(config.n_layers)])
+        self.layers = nn.ModuleList(
+            [ResidualBlock(config) for _ in range(config.n_layers)]
+        )
 
     def forward(self, x):
-        # x : (B, L, D)
+        # x : (B, L, D)
 
-        # y : (B, L, D)
+        # y : (B, L, D)
 
         for layer in self.layers:
             x = layer(x)
 
         return x
-    
-    def step(self, x, caches):
-        # x : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
 
-        # y : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
+    def step(self, x, caches):
+        # x : (B, L, D)
+        # caches : [cache(layer) for all layers],
+        #     cache : (h((B, ED, N), inputs((B, ED, d_conv-1))
+
+        # y : (B, L, D)
+        # caches : [cache(layer) for all layers],
+        #     cache : (h((B, ED, N), inputs((B, ED, d_conv-1))
 
         for i, layer in enumerate(self.layers):
             x, caches[i] = layer.step(x, caches[i])
 
         return x, caches
 
+
 class ResidualBlock(nn.Module):
+    """前置归一化 + MambaBlock + 残差连接"""
+
     def __init__(self, config: MambaConfig):
         super().__init__()
 
@@ -104,48 +150,63 @@ class ResidualBlock(nn.Module):
         self.norm = RMSNorm(config.d_model, config.rms_norm_eps, config.mup)
 
     def forward(self, x):
-        # x : (B, L, D)
+        # x : (B, L, D)
 
-        # output : (B, L, D)
+        # output : (B, L, D)
 
         output = self.mixer(self.norm(x)) + x
         return output
-    
-    def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-                # h : (B, ED, N)
-                # inputs: (B, ED, d_conv-1)
 
-        # output : (B, D)
-        # cache : (h, inputs)
+    def step(self, x, cache):
+        # x : (B, D)
+        # cache : (h, inputs)
+        # h : (B, ED, N)
+        # inputs: (B, ED, d_conv-1)
+
+        # output : (B, D)
+        # cache : (h, inputs)
 
         output, cache = self.mixer.step(self.norm(x), cache)
         output = output + x
         return output, cache
 
+
 class MambaBlock(nn.Module):
+    """Mamba Block: 选择性状态空间模型 + 门控路径"""
+
     def __init__(self, config: MambaConfig):
         super().__init__()
 
         self.config = config
 
-        # projects block input from D to 2*ED (two branches)
+        # projects block input from D to 2*ED (two branches)
+        # 两条分支: 主处理分支 + 门控分支
         self.in_proj = nn.Linear(config.d_model, 2 * config.d_inner, bias=config.bias)
 
-        self.conv1d = nn.Conv1d(in_channels=config.d_inner, out_channels=config.d_inner, 
-                              kernel_size=config.d_conv, bias=config.conv_bias, 
-                              groups=config.d_inner,
-                              padding=config.d_conv - 1)
-        
-        # projects x to input-dependent delta, B, C
-        self.x_proj = nn.Linear(config.d_inner, config.dt_rank + 2 * config.d_state, bias=False)
+        # 深度逐点卷积, 用于在时间维度上混合局部信息
+        self.conv1d = nn.Conv1d(
+            in_channels=config.d_inner,
+            out_channels=config.d_inner,
+            kernel_size=config.d_conv,
+            bias=config.conv_bias,
+            groups=config.d_inner,
+            padding=config.d_conv - 1,
+        )
 
-        # projects delta from dt_rank to d_inner
+        # projects x to input-dependent delta, B, C
+        # 接收X分支处理后的数据, 维度为ED, 为一个时间步(token)动态生成 delta, B, C
+        # 传统的SSM参数是固定的, 但Mamba通过神经网络动态生成这些参数, 使得模型能够根据输入序列的不同部分调整其状态空间行为
+        self.x_proj = nn.Linear(
+            config.d_inner, config.dt_rank + 2 * config.d_state, bias=False
+        )
+
+        # projects delta from dt_rank to d_inner
+        # x_proj生成的delta是一个低秩的版本, 这个线性层负责将其放大会d_inner维度
+        # 通过低秩分解减少参数量, 同时保持模型的表达能力
         self.dt_proj = nn.Linear(config.dt_rank, config.d_inner, bias=True)
 
-        # dt initialization
-        # dt weights
+        # dt initialization
+        # dt weights
         dt_init_std = config.dt_rank**-0.5 * config.dt_scale
         if config.dt_init == "constant":
             nn.init.constant_(self.dt_proj.weight, dt_init_std)
@@ -153,33 +214,50 @@ class MambaBlock(nn.Module):
             nn.init.uniform_(self.dt_proj.weight, -dt_init_std, dt_init_std)
         else:
             raise NotImplementedError
-        
+
         # delta bias
         dt = torch.exp(
-            torch.rand(config.d_inner) * (math.log(config.dt_max) - math.log(config.dt_min)) + math.log(config.dt_min)
+            torch.rand(config.d_inner)
+            * (math.log(config.dt_max) - math.log(config.dt_min))
+            + math.log(config.dt_min)
         ).clamp(min=config.dt_init_floor)
-        inv_dt = dt + torch.log(-torch.expm1(-dt)) # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
+        inv_dt = dt + torch.log(
+            -torch.expm1(-dt)
+        )  # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
         with torch.no_grad():
             self.dt_proj.bias.copy_(inv_dt)
-        #self.dt_proj.bias._no_reinit = True # initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
-        # todo : explain why removed
+        # self.dt_proj.bias._no_reinit = True # initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
+        # todo : explain why removed
 
         # S4D real initialization
-        A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(config.d_inner, 1)
-        self.A_log = nn.Parameter(torch.log(A)) # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
+        # A和D是可学习, 但数据无关的参数, A被存贮在log空间以确保稳定性
+        A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(
+            config.d_inner, 1
+        )
+        self.A_log = nn.Parameter(
+            torch.log(A)
+        )  # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
         self.A_log._no_weight_decay = True
 
+        # D是一个直接乘在输入x上的跳跃连接参数
         self.D = nn.Parameter(torch.ones(config.d_inner))
         self.D._no_weight_decay = True
 
-        # projects block output from ED back to D
+        # projects block output from ED back to D
+        # 将MambaBlock的输出从ED维度投影回D维度, 以匹配模型的整体维度要求
         self.out_proj = nn.Linear(config.d_inner, config.d_model, bias=config.bias)
 
         # used in jamba
         if self.config.inner_layernorms:
-            self.dt_layernorm = RMSNorm(self.config.dt_rank, config.rms_norm_eps, config.mup)
-            self.B_layernorm = RMSNorm(self.config.d_state, config.rms_norm_eps, config.mup)
-            self.C_layernorm = RMSNorm(self.config.d_state, config.rms_norm_eps, config.mup)
+            self.dt_layernorm = RMSNorm(
+                self.config.dt_rank, config.rms_norm_eps, config.mup
+            )
+            self.B_layernorm = RMSNorm(
+                self.config.d_state, config.rms_norm_eps, config.mup
+            )
+            self.C_layernorm = RMSNorm(
+                self.config.d_state, config.rms_norm_eps, config.mup
+            )
         else:
             self.dt_layernorm = None
             self.B_layernorm = None
@@ -188,6 +266,7 @@ class MambaBlock(nn.Module):
         if self.config.use_cuda:
             try:
                 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
                 self.selective_scan_cuda = selective_scan_fn
             except ImportError:
                 print("Failed to import mamba_ssm. Falling back to mamba.py.")
@@ -203,51 +282,60 @@ class MambaBlock(nn.Module):
         return dt, B, C
 
     def forward(self, x):
-        # x : (B, L, D)
-        
-        # y : (B, L, D)
+        # x : (B, L, D), B=batch size, L=seq len, D=model dim
 
+        # y : (B, L, D), B=batch size, L=seq len, D=model dim
 
         _, L, _ = x.shape
 
-        xz = self.in_proj(x) # (B, L, 2*ED)
-        x, z = xz.chunk(2, dim=-1) # (B, L, ED), (B, L, ED)
+        xz = self.in_proj(x)  # (B, L, D) -> (B, L, 2*ED)
+        x, z = xz.chunk(2, dim=-1)  # -> X: (B, L, ED), z: (B, L, ED)
 
-        # x branch
-        x = x.transpose(1, 2) # (B, ED, L)
-        x = self.conv1d(x)[:, :, :L] # depthwise convolution over time, with a short filter
-        x = x.transpose(1, 2) # (B, L, ED)
+        # x branch
+        x = x.transpose(1, 2)  # (B, L, ED) -> (B, ED, L)
+        x = self.conv1d(x)[  # 需要(B, Channels, L)的格式
+            :, :, :L
+        ]  # depthwise convolution over time, with a short filter
+        x = x.transpose(1, 2)  # (B, L, ED)
 
-        x = F.silu(x)
+        x = F.silu(x)  # silu(x) = x * sigmoid(x)
         y = self.ssm(x, z)
 
         if self.config.use_cuda:
-            output = self.out_proj(y) # (B, L, D)
-            return output # the rest of the operations are done in the ssm function (fused with the CUDA pscan)
+            output = self.out_proj(y)  # (B, L, D)
+            return output  # the rest of the operations are done in the ssm function (fused with the CUDA pscan)
 
-        # z branch
+        # z branch
         z = F.silu(z)
 
-        output = y * z
-        output = self.out_proj(output) # (B, L, D)
+        output = y * z  # (B, L, ED), 不是残差连接, 是逐元素相乘, 抑制不重要的部分
+        output = self.out_proj(output)  # (B, L, ED) -> (B, L, D)
 
         return output
-    
+
     def ssm(self, x, z):
-        # x : (B, L, ED)
+        # x : (B, L, ED)
 
-        # y : (B, L, ED)
+        # y : (B, L, ED)
 
-        A = -torch.exp(self.A_log.float()) # (ED, N)
+        # 准备 SSM 参数
+        A = -torch.exp(self.A_log.float())  # (ED, N)
         D = self.D.float()
 
-        deltaBC = self.x_proj(x) # (B, L, dt_rank+2*N)
-        delta, B, C = torch.split(deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1) # (B, L, dt_rank), (B, L, N), (B, L, N)
+        deltaBC = self.x_proj(x)  # (B, L, dt_rank+2*N)
+        delta, B, C = torch.split(
+            deltaBC,
+            [self.config.dt_rank, self.config.d_state, self.config.d_state],
+            dim=-1,
+        )  # (B, L, dt_rank), (B, L, N), (B, L, N)
         delta, B, C = self._apply_layernorms(delta, B, C)
-        delta = self.dt_proj.weight @ delta.transpose(1, 2) # (ED, dt_rank) @ (B, L, dt_rank) -> (B, ED, L)
+        # 将 delta 从低秩表示转换为完整维度
+        delta = self.dt_proj.weight @ delta.transpose(
+            1, 2
+        )  # (ED, dt_rank) @ (B, L, dt_rank) -> (B, ED, L)
         # here we just apply the matrix mul operation of delta = softplus(dt_proj(delta))
         # the rest will be applied later (fused if using cuda)
-        
+
         # choose which selective_scan function to use, according to config
         if self.config.use_cuda:
             # these are unfortunately needed for the selective_scan_cuda function
@@ -257,9 +345,19 @@ class MambaBlock(nn.Module):
             z = z.transpose(1, 2)
 
             # "softplus" + "bias" + "y * silu(z)" operations are fused
-            y = self.selective_scan_cuda(x, delta, A, B, C, D, z=z, delta_softplus=True, delta_bias=self.dt_proj.bias.float())
-            y = y.transpose(1, 2) # (B, L, ED)
-        
+            y = self.selective_scan_cuda(
+                x,
+                delta,
+                A,
+                B,
+                C,
+                D,
+                z=z,
+                delta_softplus=True,
+                delta_bias=self.dt_proj.bias.float(),
+            )
+            y = y.transpose(1, 2)  # (B, L, ED)
+
         else:
             delta = delta.transpose(1, 2)
             delta = F.softplus(delta + self.dt_proj.bias)
@@ -270,63 +368,86 @@ class MambaBlock(nn.Module):
                 y = self.selective_scan_seq(x, delta, A, B, C, D)
 
         return y
-    
+
     def selective_scan(self, x, delta, A, B, C, D):
-        # x : (B, L, ED)
-        # Δ : (B, L, ED)
-        # A : (ED, N)
-        # B : (B, L, N)
-        # C : (B, L, N)
-        # D : (ED)
+        # x : (B, L, ED)
+        # Δ : (B, L, ED)
+        # A : (ED, N)
+        # B : (B, L, N)
+        # C : (B, L, N)
+        # D : (ED)
 
-        # y : (B, L, ED)
+        # y : (B, L, ED)
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, L, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2) # (B, L, ED, N)
+        # 计算离散化的A, exp(Δ * A)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, L, ED, N)
+        # 计算离散化的B, Δ * B
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2)  # (B, L, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, L, ED, N)
-        
+        BX = deltaB * (x.unsqueeze(-1))  # (B, L, ED, N)
+
         hs = pscan(deltaA, BX)
 
-        y = (hs @ C.unsqueeze(-1)).squeeze(3) # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
+        # 用C将隐藏状态映射回输出空间
+        y = (hs @ C.unsqueeze(-1)).squeeze(
+            3
+        )  # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
 
+        # 最终加上跳跃连接部分
         y = y + D * x
 
         return y
-    
-    def selective_scan_seq(self, x, delta, A, B, C, D):
-        # x : (B, L, ED)
-        # Δ : (B, L, ED)
-        # A : (ED, N)
-        # B : (B, L, N)
-        # C : (B, L, N)
-        # D : (ED)
 
-        # y : (B, L, ED)
+    def selective_scan_seq(self, x, delta, A, B, C, D):
+        """使用序列方式实现选择性扫描 (非并行)
+        参数:
+            x : (B, L, ED), 经过卷积和激活的输入序列
+            delta : (B, L, ED), 动态生成的时间步参数, 控制A和B的离散化
+            A : (ED, N), SSM的状态转移矩阵, 控制遗忘
+            B : (B, L, N), SSM的输入矩阵, 控制输入如何影响隐藏状态
+            C : (B, L, N), SSM的输出矩阵, 控制隐藏状态如何映射到输出
+            D : (ED), 跳跃连接参数, 直接乘在输入x上
+
+            y : (B, L, ED), SSM的输出序列
+        """
+        # x : (B, L, ED)
+        # Δ : (B, L, ED)
+        # A : (ED, N)
+        # B : (B, L, N)
+        # C : (B, L, N)
+        # D : (ED)
+
+        # y : (B, L, ED)
 
         _, L, _ = x.shape
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, L, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2) # (B, L, ED, N)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, L, ED, N)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2)  # (B, L, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, L, ED, N)
+        BX = deltaB * (x.unsqueeze(-1))  # (B, L, ED, N)
 
-        h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device) # (B, ED, N)
+        # h是模型的隐藏状态, 初始化为0, 即记忆为空
+        h = torch.zeros(
+            x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device
+        )  # (B, ED, N)
         hs = []
 
         for t in range(0, L):
+            # 状态更新公式: h_t = Ā_t * h_{t-1} + B̄_t * x_t
             h = deltaA[:, t] * h + BX[:, t]
             hs.append(h)
-            
-        hs = torch.stack(hs, dim=1) # (B, L, ED, N)
 
-        y = (hs @ C.unsqueeze(-1)).squeeze(3) # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
+        hs = torch.stack(hs, dim=1)  # (B, L, ED, N)
+
+        y = (hs @ C.unsqueeze(-1)).squeeze(
+            3
+        )  # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
 
         y = y + D * x
 
         return y
-    
-    # -------------------------- inference -------------------------- #
+
+    # -------------------------- inference -------------------------- #
     """
     Concerning auto-regressive inference
 
@@ -347,88 +468,131 @@ class MambaBlock(nn.Module):
 
     As we need one such cache variable per layer, we store a caches object, which is simply a list of cache object. (See mamba_lm.py)
     """
-    
-    def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-                # h : (B, ED, N)
-                # inputs : (B, ED, d_conv-1)
-        
-        # y : (B, D)
-        # cache : (h, inputs)
-        
-        h, inputs = cache
-        
-        xz = self.in_proj(x) # (B, 2*ED)
-        x, z = xz.chunk(2, dim=1) # (B, ED), (B, ED)
 
-        # x branch
+    def step(self, x, cache):
+        """自回归推理一步
+        参数:
+            x : (B, D), 当前时间步的输入, 没有L维度, 当前时间步只有一个token
+            cache : (h, inputs)
+                h : (B, ED, N), SSM的隐藏状态
+                inputs : (B, ED, d_conv-1), 用于卷积的过去输入缓存
+
+            output : (B, D), 当前时间步的输出
+            cache : (h, inputs), 更新后的缓存
+        """
+        # x : (B, D)
+        # cache : (h, inputs)
+        # h : (B, ED, N)
+        # inputs : (B, ED, d_conv-1)
+
+        # y : (B, D)
+        # cache : (h, inputs)
+        # 长期记忆h 和 短期记忆inputs
+        h, inputs = cache
+
+        # 与forward一样, 分为两条分支
+        xz = self.in_proj(x)  # (B, 2*ED)
+        x, z = xz.chunk(2, dim=1)  # (B, ED), (B, ED)
+
+        # x branch
+        # 将inputs和当前输入x拼接, 以便进行卷积
         x_cache = x.unsqueeze(2)
-        x = self.conv1d(torch.cat([inputs, x_cache], dim=2))[:, :, self.config.d_conv-1] # (B, ED)
+        x = self.conv1d(torch.cat([inputs, x_cache], dim=2))[
+            :, :, self.config.d_conv - 1
+        ]  # (B, ED)
 
         x = F.silu(x)
         y, h = self.ssm_step(x, h)
 
-        # z branch
+        # z branch
         z = F.silu(z)
 
         output = y * z
-        output = self.out_proj(output) # (B, D)
+        output = self.out_proj(output)  # (B, D)
 
         # prepare cache for next call
-        inputs = torch.cat([inputs[:, :, 1:], x_cache], dim=2) # (B, ED, d_conv-1)
+        inputs = torch.cat([inputs[:, :, 1:], x_cache], dim=2)  # (B, ED, d_conv-1)
         cache = (h, inputs)
-        
+
         return output, cache
 
     def ssm_step(self, x, h):
-        # x : (B, ED)
-        # h : (B, ED, N)
+        """根据当前输入和隐藏状态进行SSM一步更新"""
+        # x : (B, ED)
+        # h : (B, ED, N)
 
-        # y : (B, ED)
-        # h : (B, ED, N)
+        # y : (B, ED)
+        # h : (B, ED, N)
 
-        A = -torch.exp(self.A_log.float()) # (ED, N) # todo : ne pas le faire tout le temps, puisque c'est indépendant de la timestep
+        A = -torch.exp(
+            self.A_log.float()
+        )  # (ED, N) # todo : ne pas le faire tout le temps, puisque c'est indépendant de la timestep
         D = self.D.float()
 
-        deltaBC = self.x_proj(x) # (B, dt_rank+2*N)
+        deltaBC = self.x_proj(x)  # (B, dt_rank+2*N)
 
-        delta, B, C = torch.split(deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1) # (B, dt_rank), (B, N), (B, N)
+        delta, B, C = torch.split(
+            deltaBC,
+            [self.config.dt_rank, self.config.d_state, self.config.d_state],
+            dim=-1,
+        )  # (B, dt_rank), (B, N), (B, N)
         delta, B, C = self._apply_layernorms(delta, B, C)
-        delta = F.softplus(self.dt_proj(delta)) # (B, ED)
+        delta = F.softplus(self.dt_proj(delta))  # (B, ED)
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(1) # (B, ED, N)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, ED, N)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(1)  # (B, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, ED, N)
+        BX = deltaB * (x.unsqueeze(-1))  # (B, ED, N)
 
         if h is None:
-            h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device) # (B, ED, N)
+            h = torch.zeros(
+                x.size(0),
+                self.config.d_inner,
+                self.config.d_state,
+                device=deltaA.device,
+            )  # (B, ED, N)
 
-        h = deltaA * h + BX # (B, ED, N)
+        h = deltaA * h + BX  # (B, ED, N)
 
-        y = (h @ C.unsqueeze(-1)).squeeze(2) # (B, ED, N) @ (B, N, 1) -> (B, ED, 1)
+        y = (h @ C.unsqueeze(-1)).squeeze(2)  # (B, ED, N) @ (B, N, 1) -> (B, ED, 1)
 
         y = y + D * x
 
         return y, h
 
+
 class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization
+    一种比LayerNorm更简单的归一化方法,只使用均方根来归一化输入.
+    只对数据进行缩放, 不进行中心化.即, 不关心均值, 只关心标准差.
+    """
+
     def __init__(self, d_model: int, eps: float = 1e-5, use_mup: bool = False):
         super().__init__()
 
         self.use_mup = use_mup
         self.eps = eps
 
-        # https://arxiv.org/abs/2404.05728, RMSNorm gains prevents muTransfer (section 4.2.3)
+        # https://arxiv.org/abs/2404.05728, RMSNorm gains prevents muTransfer (section 4.2.3)
         if not use_mup:
+            # 可学习的缩放参数
             self.weight = nn.Parameter(torch.ones(d_model))
 
     def forward(self, x):
+        """
+        1. 对输入向量X的每个元素求平方
+        2. 计算平方的均值
+        3. 对均值加上一个小的常数epsilon以防止除
+        4. 计算均值的平方根(即均方根)
+        5. 用输入向量X除以均方根, 实现归一化
+        """
         output = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
         if not self.use_mup:
             return output * self.weight
         else:
             return output
-    
+
+
+if __name__ == "__main__":
+    pass
