@@ -20,18 +20,19 @@ You can consider this file still WIP, as it has not been properly tested.
 
 """
 
+
 @dataclass
 class MambaConfig:
-    d_model: int # D
+    d_model: int  # D
     n_layers: int
-    dt_rank: Union[int, str] = 'auto'
-    d_state: int = 16 # N in paper/comments
-    expand_factor: int = 2 # E in paper/comments
+    dt_rank: Union[int, str] = "auto"
+    d_state: int = 16  # N in paper/comments
+    expand_factor: int = 2  # E in paper/comments
     d_conv: int = 4
 
     dt_min: float = 0.001
     dt_max: float = 0.1
-    dt_init: str = "random" # "random" or "constant"
+    dt_init: str = "random"  # "random" or "constant"
     dt_scale: float = 1.0
     dt_init_floor = 1e-4
 
@@ -39,20 +40,23 @@ class MambaConfig:
 
     bias: bool = False
     conv_bias: bool = True
-    inner_layernorms: bool = False # apply layernorms to internal activations
+    inner_layernorms: bool = False  # apply layernorms to internal activations
 
-    pscan: bool = True # use parallel scan mode or sequential mode when training
-    use_cuda: bool = False # use official CUDA implementation when training (not compatible with (b)float16)
+    pscan: bool = True  # use parallel scan mode or sequential mode when training
+    use_cuda: bool = (
+        False  # use official CUDA implementation when training (not compatible with (b)float16)
+    )
 
-    bidirectional: bool = True # use bidirectional MambaBlock
+    bidirectional: bool = True  # use bidirectional MambaBlock
 
     divide_output: bool = True
 
     def __post_init__(self):
-        self.d_inner = self.expand_factor * self.d_model # E*D = ED in comments
+        self.d_inner = self.expand_factor * self.d_model  # E*D = ED in comments
 
-        if self.dt_rank == 'auto':
+        if self.dt_rank == "auto":
             self.dt_rank = math.ceil(self.d_model / 16)
+
 
 class VMamba(nn.Module):
     def __init__(self, config: MambaConfig):
@@ -60,29 +64,32 @@ class VMamba(nn.Module):
 
         self.config = config
 
-        self.layers = nn.ModuleList([ResidualBlock(config) for _ in range(config.n_layers)])
+        self.layers = nn.ModuleList(
+            [ResidualBlock(config) for _ in range(config.n_layers)]
+        )
 
     def forward(self, x):
-        # x : (B, L, D)
+        # x : (B, L, D)
 
-        # y : (B, L, D)
+        # y : (B, L, D)
 
         for layer in self.layers:
             x = layer(x)
 
         return x
-    
-    def step(self, x, caches):
-        # x : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
 
-        # y : (B, L, D)
-        # caches : [cache(layer) for all layers], cache : (h, inputs)
+    def step(self, x, caches):
+        # x : (B, L, D)
+        # caches : [cache(layer) for all layers], cache : (h, inputs)
+
+        # y : (B, L, D)
+        # caches : [cache(layer) for all layers], cache : (h, inputs)
 
         for i, layer in enumerate(self.layers):
             x, caches[i] = layer.step(x, caches[i])
 
         return x, caches
+
 
 class ResidualBlock(nn.Module):
     def __init__(self, config: MambaConfig):
@@ -92,46 +99,57 @@ class ResidualBlock(nn.Module):
         self.norm = RMSNorm(config.d_model, config.rms_norm_eps)
 
     def forward(self, x):
-        # x : (B, L, D)
+        # x : (B, L, D)
 
-        # output : (B, L, D)
+        # output : (B, L, D)
         return self.mixer(self.norm(x)) + x
-    
-    def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-                # h : (B, ED, N)
-                # inputs: (B, ED, d_conv-1)
 
-        # output : (B, D)
-        # cache : (h, inputs)
+    def step(self, x, cache):
+        # x : (B, D)
+        # cache : (h, inputs)
+        # h : (B, ED, N)
+        # inputs: (B, ED, d_conv-1)
+
+        # output : (B, D)
+        # cache : (h, inputs)
 
         output, cache = self.mixer.step(self.norm(x), cache)
         output = output + x
         return output, cache
 
+
 class VMambaBlock(nn.Module):
+    """Vision Mamba Block, 最大的区别在于双向机制
+    与mamba.py 的MambaBlock实现做对比来看
+    """
+
     def __init__(self, config: MambaConfig):
         super().__init__()
 
         self.config = config
 
-        # projects block input from D to 2*ED (two branches)
+        # projects block input from D to 2*ED (two branches)
         self.in_proj = nn.Linear(config.d_model, 2 * config.d_inner, bias=config.bias)
 
-        self.conv1d = nn.Conv1d(in_channels=config.d_inner, out_channels=config.d_inner, 
-                              kernel_size=config.d_conv, bias=config.conv_bias, 
-                              groups=config.d_inner,
-                              padding=config.d_conv - 1)
-        
-        # projects x to input-dependent delta, B, C
-        self.x_proj = nn.Linear(config.d_inner, config.dt_rank + 2 * config.d_state, bias=False)
+        self.conv1d = nn.Conv1d(
+            in_channels=config.d_inner,
+            out_channels=config.d_inner,
+            kernel_size=config.d_conv,
+            bias=config.conv_bias,
+            groups=config.d_inner,
+            padding=config.d_conv - 1,
+        )
 
-        # projects delta from dt_rank to d_inner
+        # projects x to input-dependent delta, B, C
+        self.x_proj = nn.Linear(
+            config.d_inner, config.dt_rank + 2 * config.d_state, bias=False
+        )
+
+        # projects delta from dt_rank to d_inner
         self.dt_proj = nn.Linear(config.dt_rank, config.d_inner, bias=True)
 
-        # dt initialization
-        # dt weights
+        # dt initialization
+        # dt weights
         dt_init_std = config.dt_rank**-0.5 * config.dt_scale
         if config.dt_init == "constant":
             nn.init.constant_(self.dt_proj.weight, dt_init_std)
@@ -139,44 +157,61 @@ class VMambaBlock(nn.Module):
             nn.init.uniform_(self.dt_proj.weight, -dt_init_std, dt_init_std)
         else:
             raise NotImplementedError
-        
+
         # delta bias
         dt = torch.exp(
-            torch.rand(config.d_inner) * (math.log(config.dt_max) - math.log(config.dt_min)) + math.log(config.dt_min)
+            torch.rand(config.d_inner)
+            * (math.log(config.dt_max) - math.log(config.dt_min))
+            + math.log(config.dt_min)
         ).clamp(min=config.dt_init_floor)
-        inv_dt = dt + torch.log(-torch.expm1(-dt)) # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
+        inv_dt = dt + torch.log(
+            -torch.expm1(-dt)
+        )  # inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
         with torch.no_grad():
             self.dt_proj.bias.copy_(inv_dt)
-        #self.dt_proj.bias._no_reinit = True # initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
-        # todo : explain why removed
+        # self.dt_proj.bias._no_reinit = True # initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
+        # todo : explain why removed
 
         # S4D real initialization
-        A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(config.d_inner, 1)
-        self.A_log = nn.Parameter(torch.log(A)) # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
+        A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(
+            config.d_inner, 1
+        )
+        self.A_log = nn.Parameter(
+            torch.log(A)
+        )  # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
         self.A_log._no_weight_decay = True
 
         self.D = nn.Parameter(torch.ones(config.d_inner))
         self.D._no_weight_decay = True
 
         # Backward Parameters
+        # 双向配置, 权重用独立的一套, 防止前/后向耦合
         if config.bidirectional:
-            A_b = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(config.d_inner, 1)
+            A_b = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(
+                config.d_inner, 1
+            )
             self.A_log_b = nn.Parameter(torch.log(A_b))
             self.A_log_b._no_weight_decay = True
 
-            self.conv1d_b = nn.Conv1d(in_channels=config.d_inner, out_channels=config.d_inner,
-                                    kernel_size=config.d_conv, bias=config.conv_bias,
-                                    groups=config.d_inner,
-                                    padding=config.d_conv - 1)
-            
-            self.x_proj_b = nn.Linear(config.d_inner, config.dt_rank + 2 * config.d_state, bias=False)
+            self.conv1d_b = nn.Conv1d(
+                in_channels=config.d_inner,
+                out_channels=config.d_inner,
+                kernel_size=config.d_conv,
+                bias=config.conv_bias,
+                groups=config.d_inner,
+                padding=config.d_conv - 1,
+            )
+
+            self.x_proj_b = nn.Linear(
+                config.d_inner, config.dt_rank + 2 * config.d_state, bias=False
+            )
 
             self.dt_proj_b = nn.Linear(config.dt_rank, config.d_inner, bias=True)
 
             self.D_b = nn.Parameter(torch.ones(config.d_inner))
             self.D_b._no_weight_decay = True
 
-        # projects block output from ED back to D
+        # projects block output from ED back to D
         self.out_proj = nn.Linear(config.d_inner, config.d_model, bias=config.bias)
 
         # used in jamba
@@ -192,6 +227,7 @@ class VMambaBlock(nn.Module):
         if self.config.use_cuda:
             try:
                 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
                 self.selective_scan_cuda = selective_scan_fn
             except ImportError:
                 print("Failed to import mamba_ssm. Falling back to mamba.py.")
@@ -207,37 +243,46 @@ class VMambaBlock(nn.Module):
         return dt, B, C
 
     def forward(self, x):
-        # x : (B, L, D)
-        
-        # y : (B, L, D)
-        
-        _, L, _ = x.shape
-        xz = self.in_proj(x) # (B, L, 2*ED)
-        x, z = xz.chunk(2, dim=-1) # (B, L, ED), (B, L, ED)
-        x = x.transpose(1, 2) # (B, ED, L)
-        x = self.conv1d(x)[:, :, :L] # depthwise convolution over time, with a short filter
-        x = x.transpose(1, 2) # (B, L, ED)
-        x = F.silu(x)
-        y = self.ssm(x=x, 
-                     z=z,
-                     A_log=self.A_log,
-                     D=self.D,
-                     x_proj=self.x_proj,
-                     dt_proj=self.dt_proj)
+        # x : (B, L, D)
 
+        # y : (B, L, D)
+
+        _, L, _ = x.shape
+        xz = self.in_proj(x)  # (B, L, 2*ED)
+        x, z = xz.chunk(2, dim=-1)  # (B, L, ED), (B, L, ED)
+        x = x.transpose(1, 2)  # (B, ED, L)
+        x = self.conv1d(x)[
+            :, :, :L
+        ]  # depthwise convolution over time, with a short filter
+        x = x.transpose(1, 2)  # (B, L, ED)
+        x = F.silu(x)
+        y = self.ssm(
+            x=x,
+            z=z,
+            A_log=self.A_log,
+            D=self.D,
+            x_proj=self.x_proj,
+            dt_proj=self.dt_proj,
+        )
+
+        # 反向分支
         if self.config.bidirectional:
-            xz_b = xz.flip([1]) # (B, L, 2*ED)
-            x_b, z_b = xz_b.chunk(2, dim=-1) # (B, L, ED), (B, L, ED)
-            x_b = x_b.transpose(1, 2) # (B, ED, L)
-            x_b = self.conv1d_b(x_b)[:, :, :L] # depthwise convolution over time, with a short filter
-            x_b = x_b.transpose(1, 2) # (B, L, ED)
+            xz_b = xz.flip([1])  # (B, L, 2*ED), 沿 L 维度翻转
+            x_b, z_b = xz_b.chunk(2, dim=-1)  # (B, L, ED), (B, L, ED)
+            x_b = x_b.transpose(1, 2)  # (B, ED, L)
+            x_b = self.conv1d_b(x_b)[
+                :, :, :L
+            ]  # depthwise convolution over time, with a short filter
+            x_b = x_b.transpose(1, 2)  # (B, L, ED)
             x_b = F.silu(x_b)
-            y_b = self.ssm(x=x_b,
-                           z=z_b,
-                           A_log=self.A_log_b,
-                           D=self.D_b,
-                           x_proj=self.x_proj_b,
-                           dt_proj=self.dt_proj_b)
+            y_b = self.ssm(  # 右→左
+                x=x_b,
+                z=z_b,
+                A_log=self.A_log_b,
+                D=self.D_b,
+                x_proj=self.x_proj_b,
+                dt_proj=self.dt_proj_b,
+            )
 
         if self.config.use_cuda:
             if not self.config.bidirectional:
@@ -247,7 +292,7 @@ class VMambaBlock(nn.Module):
                     return self.out_proj((y + y_b.flip([1])) / 2)
                 else:
                     return self.out_proj(y + y_b.flip([1]))
-        
+
         z = F.silu(z)
         y = y * z
         if not self.config.bidirectional:
@@ -259,22 +304,28 @@ class VMambaBlock(nn.Module):
                 return self.out_proj((y + y_b.flip([1])) / 2)
             else:
                 return self.out_proj(y + y_b.flip([1]))
-    
+
     def ssm(self, x, z, A_log, D, x_proj, dt_proj):
-        # x : (B, L, ED)
+        # x : (B, L, ED)
 
-        # y : (B, L, ED)
+        # y : (B, L, ED)
 
-        A = -torch.exp(A_log.float()) # (ED, N)
+        A = -torch.exp(A_log.float())  # (ED, N)
         D = D.float()
 
-        deltaBC = x_proj(x) # (B, L, dt_rank+2*N)
-        delta, B, C = torch.split(deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1) # (B, L, dt_rank), (B, L, N), (B, L, N)
+        deltaBC = x_proj(x)  # (B, L, dt_rank+2*N)
+        delta, B, C = torch.split(
+            deltaBC,
+            [self.config.dt_rank, self.config.d_state, self.config.d_state],
+            dim=-1,
+        )  # (B, L, dt_rank), (B, L, N), (B, L, N)
         delta, B, C = self._apply_layernorms(delta, B, C)
-        delta = dt_proj.weight @ delta.transpose(1, 2) # (ED, dt_rank) @ (B, L, dt_rank) -> (B, ED, L)
+        delta = dt_proj.weight @ delta.transpose(
+            1, 2
+        )  # (ED, dt_rank) @ (B, L, dt_rank) -> (B, ED, L)
         # here we just apply the matrix mul operation of delta = softplus(dt_proj(delta))
         # the rest will be applied later (fused if using cuda)
-        
+
         # choose which selective_scan function to use, according to config
         if self.config.use_cuda:
             # these are unfortunately needed for the selective_scan_cuda function
@@ -284,9 +335,19 @@ class VMambaBlock(nn.Module):
             z = z.transpose(1, 2)
 
             # "softplus" + "bias" + "y * silu(z)" operations are fused
-            y = self.selective_scan_cuda(x, delta, A, B, C, D, z=z, delta_softplus=True, delta_bias=dt_proj.bias.float())
-            y = y.transpose(1, 2) # (B, L, ED)
-        
+            y = self.selective_scan_cuda(
+                x,
+                delta,
+                A,
+                B,
+                C,
+                D,
+                z=z,
+                delta_softplus=True,
+                delta_bias=dt_proj.bias.float(),
+            )
+            y = y.transpose(1, 2)  # (B, L, ED)
+
         else:
             delta = delta.transpose(1, 2)
             delta = F.softplus(delta + dt_proj.bias)
@@ -297,63 +358,69 @@ class VMambaBlock(nn.Module):
                 y = self.selective_scan_seq(x, delta, A, B, C, D)
 
         return y
-    
+
     def selective_scan(self, x, delta, A, B, C, D):
-        # x : (B, L, ED)
-        # Δ : (B, L, ED)
-        # A : (ED, N)
-        # B : (B, L, N)
-        # C : (B, L, N)
-        # D : (ED)
+        # x : (B, L, ED)
+        # Δ : (B, L, ED)
+        # A : (ED, N)
+        # B : (B, L, N)
+        # C : (B, L, N)
+        # D : (ED)
 
-        # y : (B, L, ED)
+        # y : (B, L, ED)
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, L, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2) # (B, L, ED, N)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, L, ED, N)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2)  # (B, L, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, L, ED, N)
-        
+        BX = deltaB * (x.unsqueeze(-1))  # (B, L, ED, N)
+
         hs = pscan(deltaA, BX)
 
-        y = (hs @ C.unsqueeze(-1)).squeeze(3) # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
+        y = (hs @ C.unsqueeze(-1)).squeeze(
+            3
+        )  # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
 
         y = y + D * x
 
         return y
-    
-    def selective_scan_seq(self, x, delta, A, B, C, D):
-        # x : (B, L, ED)
-        # Δ : (B, L, ED)
-        # A : (ED, N)
-        # B : (B, L, N)
-        # C : (B, L, N)
-        # D : (ED)
 
-        # y : (B, L, ED)
+    def selective_scan_seq(self, x, delta, A, B, C, D):
+        # x : (B, L, ED)
+        # Δ : (B, L, ED)
+        # A : (ED, N)
+        # B : (B, L, N)
+        # C : (B, L, N)
+        # D : (ED)
+
+        # y : (B, L, ED)
 
         _, L, _ = x.shape
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, L, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2) # (B, L, ED, N)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, L, ED, N)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2)  # (B, L, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, L, ED, N)
+        BX = deltaB * (x.unsqueeze(-1))  # (B, L, ED, N)
 
-        h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device) # (B, ED, N)
+        h = torch.zeros(
+            x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device
+        )  # (B, ED, N)
         hs = []
 
         for t in range(0, L):
             h = deltaA[:, t] * h + BX[:, t]
             hs.append(h)
-            
-        hs = torch.stack(hs, dim=1) # (B, L, ED, N)
 
-        y = (hs @ C.unsqueeze(-1)).squeeze(3) # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
+        hs = torch.stack(hs, dim=1)  # (B, L, ED, N)
+
+        y = (hs @ C.unsqueeze(-1)).squeeze(
+            3
+        )  # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
 
         y = y + D * x
 
         return y
-    
-    # -------------------------- inference -------------------------- #
+
+    # -------------------------- inference -------------------------- #
     """
     Concerning auto-regressive inference
 
@@ -374,73 +441,87 @@ class VMambaBlock(nn.Module):
 
     As we need one such cache variable per layer, we store a caches object, which is simply a list of cache object. (See mamba_lm.py)
     """
-    
-    def step(self, x, cache):
-        # x : (B, D)
-        # cache : (h, inputs)
-                # h : (B, ED, N)
-                # inputs : (B, ED, d_conv-1)
-        
-        # y : (B, D)
-        # cache : (h, inputs)
-        
-        h, inputs = cache
-        
-        xz = self.in_proj(x) # (B, 2*ED)
-        x, z = xz.chunk(2, dim=1) # (B, ED), (B, ED)
 
-        # x branch
+    def step(self, x, cache):
+        # x : (B, D)
+        # cache : (h, inputs)
+        # h : (B, ED, N)
+        # inputs : (B, ED, d_conv-1)
+
+        # y : (B, D)
+        # cache : (h, inputs)
+
+        h, inputs = cache
+
+        xz = self.in_proj(x)  # (B, 2*ED)
+        x, z = xz.chunk(2, dim=1)  # (B, ED), (B, ED)
+
+        # x branch
         x_cache = x.unsqueeze(2)
-        x = self.conv1d(torch.cat([inputs, x_cache], dim=2))[:, :, self.config.d_conv-1] # (B, ED)
+        x = self.conv1d(torch.cat([inputs, x_cache], dim=2))[
+            :, :, self.config.d_conv - 1
+        ]  # (B, ED)
 
         x = F.silu(x)
         y, h = self.ssm_step(x, h)
 
-        # z branch
+        # z branch
         z = F.silu(z)
 
         output = y * z
-        output = self.out_proj(output) # (B, D)
+        output = self.out_proj(output)  # (B, D)
 
         # prepare cache for next call
-        inputs = torch.cat([inputs[:, :, 1:], x_cache], dim=2) # (B, ED, d_conv-1)
+        inputs = torch.cat([inputs[:, :, 1:], x_cache], dim=2)  # (B, ED, d_conv-1)
         cache = (h, inputs)
-        
+
         return output, cache
 
     def ssm_step(self, x, h):
-        # x : (B, ED)
-        # h : (B, ED, N)
+        # x : (B, ED)
+        # h : (B, ED, N)
 
-        # y : (B, ED)
-        # h : (B, ED, N)
+        # y : (B, ED)
+        # h : (B, ED, N)
 
-        A = -torch.exp(self.A_log.float()) # (ED, N) # todo : ne pas le faire tout le temps, puisque c'est indépendant de la timestep
+        A = -torch.exp(
+            self.A_log.float()
+        )  # (ED, N) # todo : ne pas le faire tout le temps, puisque c'est indépendant de la timestep
         D = self.D.float()
 
-        deltaBC = self.x_proj(x) # (B, dt_rank+2*N)
+        deltaBC = self.x_proj(x)  # (B, dt_rank+2*N)
 
-        delta, B, C = torch.split(deltaBC, [self.config.dt_rank, self.config.d_state, self.config.d_state], dim=-1) # (B, dt_rank), (B, N), (B, N)
+        delta, B, C = torch.split(
+            deltaBC,
+            [self.config.dt_rank, self.config.d_state, self.config.d_state],
+            dim=-1,
+        )  # (B, dt_rank), (B, N), (B, N)
         delta, B, C = self._apply_layernorms(delta, B, C)
-        delta = F.softplus(self.dt_proj(delta)) # (B, ED)
+        delta = F.softplus(self.dt_proj(delta))  # (B, ED)
 
-        deltaA = torch.exp(delta.unsqueeze(-1) * A) # (B, ED, N)
-        deltaB = delta.unsqueeze(-1) * B.unsqueeze(1) # (B, ED, N)
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, ED, N)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(1)  # (B, ED, N)
 
-        BX = deltaB * (x.unsqueeze(-1)) # (B, ED, N)
+        BX = deltaB * (x.unsqueeze(-1))  # (B, ED, N)
 
         if h is None:
-            h = torch.zeros(x.size(0), self.config.d_inner, self.config.d_state, device=deltaA.device) # (B, ED, N)
+            h = torch.zeros(
+                x.size(0),
+                self.config.d_inner,
+                self.config.d_state,
+                device=deltaA.device,
+            )  # (B, ED, N)
 
-        h = deltaA * h + BX # (B, ED, N)
+        h = deltaA * h + BX  # (B, ED, N)
 
-        y = (h @ C.unsqueeze(-1)).squeeze(2) # (B, ED, N) @ (B, N, 1) -> (B, ED, 1)
+        y = (h @ C.unsqueeze(-1)).squeeze(2)  # (B, ED, N) @ (B, N, 1) -> (B, ED, 1)
 
         y = y + D * x
 
         return y, h
 
-# taken straight from https://github.com/johnma2006/mamba-minimal/blob/master/model.py
+
+# taken straight from https://github.com/johnma2006/mamba-minimal/blob/master/model.py
 class RMSNorm(nn.Module):
     def __init__(self, d_model: int, eps: float = 1e-5):
         super().__init__()
@@ -449,7 +530,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(d_model))
 
     def forward(self, x):
-        output = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+        output = (
+            x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+        )
 
         return output
-    
