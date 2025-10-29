@@ -11,6 +11,7 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 # 'state-spaces/mamba-370m'
 # 'state-spaces/mamba-130m'
 model = from_pretrained("state-spaces/mamba-130m").to(device)
+print(model)
 tokenizer = AutoTokenizer.from_pretrained("EleutherAI/gpt-neox-20b")
 output = model.generate(tokenizer, "Mamba is a type of")
 print(output)
