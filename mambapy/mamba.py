@@ -196,6 +196,7 @@ class MambaBlock(nn.Module):
         # projects x to input-dependent delta, B, C
         # 接收X分支处理后的数据, 维度为ED, 为一个时间步(token)动态生成 delta, B, C
         # 传统的SSM参数是固定的, 但Mamba通过神经网络动态生成这些参数, 使得模型能够根据输入序列的不同部分调整其状态空间行为
+        # 其中,dt_rank 控制 delta 的复杂度和表达能力, d_state 是B, C的维度, 影响模型的记忆容量
         self.x_proj = nn.Linear(
             config.d_inner, config.dt_rank + 2 * config.d_state, bias=False
         )
@@ -230,7 +231,9 @@ class MambaBlock(nn.Module):
         # todo : explain why removed
 
         # S4D real initialization
+        # B, C是动态生成的, 但是A和D是训练得到的
         # A和D是可学习, 但数据无关的参数, A被存贮在log空间以确保稳定性
+        # 使用时通过-torch.exp(self.A_log) 來计算.
         A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(
             config.d_inner, 1
         )
@@ -437,12 +440,15 @@ class MambaBlock(nn.Module):
             h = deltaA[:, t] * h + BX[:, t]
             hs.append(h)
 
+        # 收集并堆叠所有时间步的隐藏状态
         hs = torch.stack(hs, dim=1)  # (B, L, ED, N)
 
+        # 用C将隐藏状态映射回输出空间
         y = (hs @ C.unsqueeze(-1)).squeeze(
             3
         )  # (B, L, ED, N) @ (B, L, N, 1) -> (B, L, ED, 1)
 
+        # 最终加上跳跃连接部分
         y = y + D * x
 
         return y
@@ -467,6 +473,25 @@ class MambaBlock(nn.Module):
     The torch.zeros() isn't a problem (it's same as just feeding the input, because the conv1d is padded)
 
     As we need one such cache variable per layer, we store a caches object, which is simply a list of cache object. (See mamba_lm.py)
+
+    关于自回归推理
+
+    使用Mamba的酷炫之处在于: 推理过程与序列长度无关
+    我们只需为每个层在缓存中保留两项内容:
+    - 隐藏状态h(即(B, ED, N)),这与进行RNN推理时的常规操作一致
+        - 该层最后 d_conv-1 个输入,用于计算时间维度的卷积(即1D卷积)
+        (d_conv是固定值,因此序列生成过程中缓存不会膨胀)
+        (且d_conv通常极小,如4,故只需"记住"最后3个输入)
+
+        具体而言,这两项数据被封装在缓存元组中,分别命名为h和inputs.
+        h的结构为(B, ED, N),inputs的结构为(B, ED, d_conv-1)
+        MambaBlock.step()接收该缓存,在输出结果的同时,也会输出更新后的缓存以供下次调用.
+
+        缓存对象初始化方式如下:(None, torch.zeros()).
+        当h为None时,选择性扫描函数会检测到该情况并以h=0开始计算.
+        torch.zeros()不会造成问题(其效果等同于直接输入数据,因为convolution1d会自动填充).
+
+    由于每层都需要一个缓存变量,我们存储了一个 caches 对象,该对象本质上是缓存对象的列表.(详见 mamba_lm.py)
     """
 
     def step(self, x, cache):
