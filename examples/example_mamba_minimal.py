@@ -63,3 +63,7 @@ def generate(prompt: str, seed: int = 0, show_perf: bool = True):
 
 
 generate("Mamba is a new state space model architecture")
+
+generate("The meaning of life is")
+
+generate("CUDA is Nvidia's biggest moat")

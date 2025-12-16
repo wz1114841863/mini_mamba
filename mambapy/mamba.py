@@ -202,7 +202,7 @@ class MambaBlock(nn.Module):
         )
 
         # projects delta from dt_rank to d_inner
-        # x_proj生成的delta是一个低秩的版本, 这个线性层负责将其放大会d_inner维度
+        # x_proj生成的delta是一个低秩的版本, 这个线性层负责将其放大回d_inner维度
         # 通过低秩分解减少参数量, 同时保持模型的表达能力
         self.dt_proj = nn.Linear(config.dt_rank, config.d_inner, bias=True)
 
@@ -232,11 +232,15 @@ class MambaBlock(nn.Module):
 
         # S4D real initialization
         # B, C是动态生成的, 但是A和D是训练得到的
-        # A和D是可学习, 但数据无关的参数, A被存贮在log空间以确保稳定性
+        # A和D是可学习, 但数据无关的参数
+
+        # A被存贮在log空间以确保稳定性
         # 使用时通过-torch.exp(self.A_log) 來计算.
+        # Mamba1中A是一个对角矩阵,意味着它的参数训练完之后就是恒定的,
+        # 而且状态之间的向量更新彼此互不影响,同时乘以放缩系数Δ
         A = torch.arange(1, config.d_state + 1, dtype=torch.float32).repeat(
             config.d_inner, 1
-        )
+        )  # A: (config.d_inner, config.d_state)
         self.A_log = nn.Parameter(
             torch.log(A)
         )  # why store A in log ? to keep A < 0 (cf -torch.exp(...)) ? for gradient stability ?
