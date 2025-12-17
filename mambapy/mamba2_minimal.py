@@ -10,11 +10,11 @@ A minimal, single-file implementation of the Mamba-2 model in PyTorch.
 """
 
 import json
-from dataclasses import dataclass
-from typing import Iterable, NamedTuple, TypeAlias, cast
-
 import torch
 import torch.nn.functional as F
+
+from dataclasses import dataclass
+from typing import Iterable, NamedTuple, TypeAlias, cast
 from einops import rearrange, repeat
 from torch import LongTensor, Tensor, nn
 
